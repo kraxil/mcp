@@ -4045,7 +4045,8 @@ class AirSimClientWrapper:
         self.last_image = None       # 最近一次航拍图片的绝对路径
         self.cruise_task = None
         self.cruise_stop_flag = False
-        self.cruise_info = {"running": False, "index": 0, "total": 0, "loop": 0, "loops": 0, "waypoint": ""}
+        self.cruise_info = {"running": False, "index": 0, "total": 0, "loop": 0, "loops": 0,
+                            "waypoint": "", "error": ""}
         self.cap_lock = threading.Lock()   # capture_client 上的状态读取/截图串行化
 
     def _read_client(self):
@@ -4124,7 +4125,7 @@ class AirSimClientWrapper:
         st = await self.state()
         return f"✅ 已起飞并升到 {st['altitude']}m（x={st['x']}, y={st['y']}）"
 
-    async def land(self, timeout=20):
+    async def descend(self, timeout=20):
         def _do():
             c = self._require()
             pos = c.getMultirotorState().kinematics_estimated.position
@@ -4137,8 +4138,8 @@ class AirSimClientWrapper:
 
         await self._run(_do, timeout=timeout + 30)
         st = await self.state()
-        return (f"✅ 已降到地面高度并悬停，高度 {st['altitude']}m，"
-                f"状态={st['landed_state']}（如需完全落地请用 reset_drone 回起点）")
+        return (f"✅ 已下降到基准高度并悬停，当前高度 {st['altitude']}m，状态={st['landed_state']}"
+                f"（未真正落地/停机，如需落地或回起点请用 reset_drone）")
 
     async def fly_to(self, x, y, altitude=30.0, speed=5.0, timeout=30):
         def _do():
@@ -4161,12 +4162,18 @@ class AirSimClientWrapper:
                 img = c.simGetImage(str(camera), airsim.ImageType.Scene)
             if not img:
                 raise RuntimeError("相机返回空图像，请确认相机编号（默认 0）")
-            out_dir = os.path.join(os.path.dirname(__file__), "output", "air")
+            out_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "output", "air"))
             os.makedirs(out_dir, exist_ok=True)
-            name = file_name or f"drone_{time.strftime('%Y%m%d_%H%M%S')}.png"
+            # 只取最后一段文件名并剔除引号/斜杠，防止 ../../ 之类的路径穿越把图写到 output/air 外面
+            name = os.path.basename(str(file_name or "").replace("\\", "/")).strip()
+            name = "".join(ch for ch in name if ch not in '<>"\'')
+            if name in ("", ".", ".."):
+                name = f"drone_{time.strftime('%Y%m%d_%H%M%S')}.png"
             if not name.lower().endswith(".png"):
                 name += ".png"
-            path = os.path.join(out_dir, name)
+            path = os.path.abspath(os.path.join(out_dir, name))
+            if os.path.dirname(path) != out_dir:
+                raise RuntimeError(f"非法文件名，只允许保存到 output/air 下: {file_name}")
             with open(path, "wb") as f:
                 f.write(img)
             return path
@@ -4214,7 +4221,7 @@ class AirSimClientWrapper:
         self.cruise_stop_flag = False
         loops = int(loops or 0)
         self.cruise_info = {"running": True, "index": 0, "total": len(pts),
-                            "loop": 0, "loops": loops, "waypoint": ""}
+                            "loop": 0, "loops": loops, "waypoint": "", "error": ""}
         self.cruise_task = asyncio.create_task(self._cruise_loop(pts, float(altitude), float(speed), loops))
         route = " -> ".join(f"({x:g},{y:g})" for x, y in pts)
         loop_txt = "无限巡航" if loops <= 0 else f"{loops} 圈"
@@ -4224,6 +4231,7 @@ class AirSimClientWrapper:
     async def _cruise_loop(self, pts, altitude, speed, loops):
         target_z = (self.home_z if self.home_z is not None else 0.0) - abs(altitude)  # 全程固定高度
         st = self.cruise_info
+        fails = 0      # 连续失败计数：区分“用户主动停止”和“真的失联/异常”
         try:
             lap = 0
             while (loops <= 0 or lap < loops) and not self.cruise_stop_flag:
@@ -4239,8 +4247,16 @@ class AirSimClientWrapper:
                             lambda x=wx, y=wy: self._require().moveToPositionAsync(
                                 x, y, target_z, speed, timeout_sec=60).join(),
                             timeout=70)
-                    except Exception:
-                        # 单点超时/被 cancelLastTask 打断时不中断整条航线
+                        fails = 0
+                    except Exception as e:
+                        if self.cruise_stop_flag:
+                            break      # 被 stop_cruise 打断，不算故障
+                        fails += 1
+                        st["error"] = f"航点 ({wx:g},{wy:g}) 执行失败：{e}"
+                        if fails >= 3:
+                            # 连续 3 个航点失败，说明失联或场景异常；loops=0 时不能一直空转
+                            st["error"] += f"（连续 {fails} 个航点失败，巡航已终止）"
+                            return
                         continue
         finally:
             st["running"] = False
@@ -4277,8 +4293,33 @@ class AirSimClientWrapper:
             return (f"🛰 巡航中：第 {info['loop']}/{loops_txt} 圈，"
                     f"航点 {info['index']}/{info['total']} {info['waypoint']}，"
                     f"当前 x={st['x']} y={st['y']} 高度={st['altitude']}m 速度={st['speed']}m/s")
-        return (f"🛰 巡航未在运行，当前位置 x={st['x']} y={st['y']} "
-                f"高度={st['altitude']}m 速度={st['speed']}m/s")
+        msg = (f"🛰 巡航未在运行，当前位置 x={st['x']} y={st['y']} "
+               f"高度={st['altitude']}m 速度={st['speed']}m/s")
+        if info.get("error"):
+            msg += f"\n⚠️ 上次巡航异常：{info['error']}"
+        return msg
+
+    async def shutdown(self):
+        """重启/切换模拟器前清理：先停巡航、释放两条连接，避免旧任务继续打已销毁的 world。"""
+        self.cruise_stop_flag = True
+        task, self.cruise_task = self.cruise_task, None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except BaseException:
+                pass
+        self.cruise_info["running"] = False
+        for attr in ("capture_client", "client"):
+            conn = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        self.home_z = None
+        self.ip = self.port = None
 
     async def reset(self):
         def _do():
@@ -4299,12 +4340,6 @@ class AirSimClientWrapper:
 # 全局客户端实例
 carla_client = CarlaClient()
 air_client = AirSimClientWrapper()
-
-# 进程启动即准备好 AirSim 配置：插件只在模拟器启动时读一次，晚于模拟器就没用
-try:
-    ensure_airsim_settings()
-except Exception:
-    pass
 
 async def connect_carla_impl(host: str = 'localhost', port: int = 2000) -> str:
     success = await carla_client.connect(host, port)
@@ -5186,9 +5221,9 @@ async def takeoff_drone(altitude: float = 10.0, timeout: int = 20) -> str:
 
 
 @mcp.tool()
-async def land_drone(timeout: int = 20) -> str:
-    """无人机降落"""
-    return await air_client.land(timeout)
+async def descend_drone(timeout: int = 20) -> str:
+    """无人机下降到起飞基准高度附近并悬停（不真正落地、不解锁）。需要完全落地或回起点请用 reset_drone"""
+    return await air_client.descend(timeout)
 
 
 @mcp.tool()
@@ -5271,19 +5306,52 @@ def _simulator_launch_info():
     return None, False, None
 
 
+_SIM_PROC = None      # 本进程启动的模拟器句柄（切换模式时按 PID 结束）
+
+
+def _pids_listening(port):
+    """返回监听指定端口的进程 PID（用 netstat -ano 解析，不依赖第三方库）。"""
+    pids = set()
+    try:
+        out = subprocess.run(["netstat", "-ano"], capture_output=True, text=True, timeout=20).stdout
+    except Exception:
+        return pids
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 5 or "LISTENING" not in line.upper():
+            continue
+        if parts[1].endswith(f":{port}") and parts[-1].isdigit():
+            pids.add(int(parts[-1]))
+    return pids
+
+
 def _kill_simulator_processes():
+    """只结束本服务用的模拟器：优先本次启动的进程树，其次占用 CARLA RPC 端口的进程。
+    不再 taskkill /F /IM 按镜像名全杀，避免把用户自己开的 CarlaUE4 一起结束。"""
+    global _SIM_PROC
     taskkill = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "taskkill.exe")
-    for name in ("CarlaUE4-Win64-Shipping.exe", "CarlaUE4.exe"):
+
+    def _kill(pid):
         try:
-            subprocess.run([taskkill, "/F", "/IM", name], capture_output=True, text=True, timeout=15)
+            subprocess.run([taskkill, "/F", "/T", "/PID", str(pid)],
+                           capture_output=True, text=True, timeout=20)
         except Exception:
             pass
+
+    if _SIM_PROC is not None:
+        if _SIM_PROC.poll() is None:
+            _kill(_SIM_PROC.pid)
+        _SIM_PROC = None
+    for pid in _pids_listening(2000):
+        _kill(pid)
 
 
 async def switch_sim_mode_impl(mode: str = "car") -> str:
     """重启模拟器进程并以指定 GameMode 启动：car -> ?GAME=CARLA，air -> ?GAME=AIR。
     不用 load_world 热切换：实测 ?GAME 选项会让 UE 主线程卡死。
+    仅支持 Windows：模拟器可执行文件只找 CarlaUE4-Win64-Shipping.exe。
     """
+    global _SIM_PROC
     mode = (mode or "").strip().lower()
     if mode in ("car", "carla", "vehicle", "小车", "车"):
         target = "car"
@@ -5300,6 +5368,13 @@ async def switch_sim_mode_impl(mode: str = "car") -> str:
     game = "AIR" if target == "air" else "CARLA"
     world_name = f"{map_name}?GAME={game}"
     app_logger.info(f"🔁 重启模拟器切换模式: {world_name}")
+
+    # 先清理旧状态再杀进程：否则巡航任务和旧连接会继续向已销毁的 world 发指令
+    await air_client.shutdown()
+    try:
+        await carla_client.cleanup()
+    except Exception as e:
+        app_logger.warning(f"⚠️ 切换前清理 CARLA 失败（忽略）: {e}")
 
     _kill_simulator_processes()
     # 切无人机前先保证 AirSim 配置文件就位（AirSim 只在启动时读一次 settings.json）
@@ -5324,8 +5399,8 @@ async def switch_sim_mode_impl(mode: str = "car") -> str:
         "-unattended", "-nosound", "-UseVSync",
     ]
     try:
-        subprocess.Popen(args, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+        _SIM_PROC = subprocess.Popen(args, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                     creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
     except Exception as e:
         return f"❌ 启动模拟器失败：{e}"
 
@@ -7896,7 +7971,7 @@ class FastMCPGitHubAssistant:
                 "type": "function",
                 "function": {
                     "name": "switch_sim_mode",
-                    "description": "切换仿真模式：car=小车（CARLA 视角），air=无人机（AirSim）。会重启模拟器进程（约 60-90 秒）并清空场景。当用户说'切换到小车'、'改成无人机'、'换模式'时使用。",
+                    "description": "切换仿真模式：car=小车（CARLA 视角），air=无人机（AirSim）。会重启模拟器进程（约 60-90 秒）并清空场景。仅支持 Windows（依赖 CarlaUE4-Win64-Shipping.exe）。当用户说'切换到小车'、'改成无人机'、'换模式'时使用。",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -7951,12 +8026,12 @@ class FastMCPGitHubAssistant:
             {
                 "type": "function",
                 "function": {
-                    "name": "land_drone",
-                    "description": "无人机降落。当用户要求'降落'、'落地'时使用。",
+                    "name": "descend_drone",
+                    "description": "无人机下降到起飞基准高度附近并悬停，不会真正落地或停机。用户要'降落'、'落地'时可用；要完全落地或回起点用 reset_drone。",
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "timeout": {"type": "integer", "description": "降落超时时间（秒）", "default": 20}
+                            "timeout": {"type": "integer", "description": "下降超时时间（秒）", "default": 20}
                         },
                         "required": []
                     }
@@ -8779,8 +8854,8 @@ class FastMCPGitHubAssistant:
                 )
                 return {"success": True, "data": result}
 
-            elif function_name == "land_drone":
-                result = await air_client.land(int(arguments.get("timeout", 20)))
+            elif function_name == "descend_drone":
+                result = await air_client.descend(int(arguments.get("timeout", 20)))
                 return {"success": True, "data": result}
 
             elif function_name == "fly_drone_to":
@@ -9338,7 +9413,7 @@ class FastMCPGitHubAssistant:
 
     async def run_tool_direct(self, tool, arguments):
         """不经过大模型，直接执行工具（快捷按钮与文字意图共用）。"""
-        _air_only_tools = {"connect_air", "get_drone_state", "takeoff_drone", "land_drone",
+        _air_only_tools = {"connect_air", "get_drone_state", "takeoff_drone", "descend_drone",
                            "fly_drone_to", "capture_drone_image", "reset_drone",
                            "cruise_drone", "stop_cruise", "get_cruise_status",
                            "switch_sim_mode"}
@@ -9511,7 +9586,7 @@ AirSim 无人机（空中端）功能：
 38. connect_air - 连接 AirSim 无人机仿真（默认 127.0.0.1:41451）。调用任何无人机工具前必须先连接
 39. get_drone_state - 获取无人机状态：NED 坐标(x北/y东)、离地高度、速度、是否着陆
 40. takeoff_drone - 无人机起飞并升到指定高度，参数：altitude(离地高度米, 默认10), timeout(默认20秒)
-41. land_drone - 无人机降落，参数：timeout(默认20秒)
+41. descend_drone - 下降到起飞基准高度附近并悬停（不真正落地/停机），参数：timeout(默认20秒)；要完全落地或回起点用 reset_drone
 42. fly_drone_to - 飞到指定点，参数：x(北向米), y(东向米), altitude(离地高度米, 默认30), speed(默认5m/s), timeout(默认30秒)
 43. capture_drone_image - 机载相机截图，参数：camera(默认"0"), file_name(留空自动命名)，保存到 llm/output/air
 44. reset_drone - 重置无人机到初始位置并重新解锁
@@ -9793,12 +9868,19 @@ async def download_file(filename: str):
     return {"error": "文件不存在"}
 # ===== 新增结束 =====
 
+def _air_image_url(path):
+    """把本地截图路径转成网页可访问的地址（文件名做 URL 编码，避免空格/中文/引号破坏属性）"""
+    from urllib.parse import quote
+    return "/air_image/" + quote(os.path.basename(str(path)))
+
+
 @app.get("/air_image/{filename}")
 async def air_image(filename: str):
     """航拍图片在线预览：网页里的 <img> 直接引用这个地址"""
-    base = Path(__file__).parent / "output" / "air"
-    fp = base / filename
-    if fp.exists() and fp.suffix.lower() == ".png":
+    base = (Path(__file__).parent / "output" / "air").resolve()
+    name = Path(str(filename).replace("\\", "/")).name      # 只取文件名，挡住 ../ 穿越
+    fp = (base / name).resolve()
+    if fp.suffix.lower() == ".png" and fp.is_file() and fp.parent == base:
         return FileResponse(path=str(fp), media_type="image/png")
     return {"error": "图片不存在"}
 
@@ -10432,7 +10514,7 @@ def get_web_interface():
                 <button class="qbtn qbtn-air" onclick="runQuickTool('get_cruise_status', {}, this)">🛰 巡航进度</button>
                 <button class="qbtn qbtn-air" onclick="runQuickTool('stop_cruise', {}, this)">🛑 停止巡航</button>
                 <button class="qbtn qbtn-air" onclick="runQuickTool('capture_drone_image', {}, this)">📷 航拍截图</button>
-                <button class="qbtn qbtn-air" onclick="runQuickTool('land_drone', {}, this)">🛬 降落</button>
+                <button class="qbtn qbtn-air" onclick="runQuickTool('descend_drone', {}, this)">⬇️ 下降</button>
             </div>
         </div>
 
@@ -10559,12 +10641,17 @@ async function submitMessage() {
     }
 }
 
+function escAttr(s) {
+    return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
 function addImage(url) {
-    if (document.querySelector(`img.chat-img[src="${url}"]`)) return;   // 同一条消息已经贴出这张图就不重复贴
+    if (Array.prototype.some.call(document.querySelectorAll('img.chat-img'), im => im.getAttribute('src') === url)) return;   // 同一条消息已经贴出这张图就不重复贴
+    const safe = escAttr(url);
     const messages = document.getElementById('messages');
     const div = document.createElement('div');
     div.className = 'message assistant-message';
-    div.innerHTML = `<a href="${url}" target="_blank"><img class="chat-img" src="${url}" alt="航拍图"></a>`;
+    div.innerHTML = `<a href="${safe}" target="_blank"><img class="chat-img" src="${safe}" alt="航拍图"></a>`;
     messages.appendChild(div);
     messages.scrollTop = messages.scrollHeight;
 }
@@ -10576,8 +10663,8 @@ function addMessage(content, sender, toolCalls) {
 
     // 文本里出现 output/air/xxx.png 时，直接在消息下面显示这张图
     let attach = '';
-    const hit = String(content).match(/output[\\\/]+air[\\\/]+([^\\\/"']+\.png)/i);
-    if (hit) attach = `<a href="/air_image/${hit[1]}" target="_blank"><img class="chat-img" src="/air_image/${hit[1]}" alt="航拍图"></a>`;
+    const hit = String(content).match(/output[\\\\/]+air[\\\\/]+([^\\\\/"']+\\.png)/i);
+    if (hit) attach = `<a href="/air_image/${escAttr(hit[1])}" target="_blank"><img class="chat-img" src="/air_image/${escAttr(hit[1])}" alt="航拍图"></a>`;
 
     let html = `<div>${content}</div>${attach}`;
 
@@ -10665,7 +10752,7 @@ async def chat(message: str = Form(...)):
         }
         # 本轮如果产生了新航拍图，额外返回图片地址，前端直接显示
         if air_client.last_image and air_client.last_image != before:
-            payload["image_url"] = f"/air_image/{os.path.basename(air_client.last_image)}"
+            payload["image_url"] = _air_image_url(air_client.last_image)
         return payload
     except Exception as e:
         app_logger.error(f"❌ FastMCP聊天处理失败: {str(e)}")
@@ -10687,7 +10774,7 @@ async def run_tool(tool: str = Form(...), args: str = Form("{}")):
         ok, message = await assistant.run_tool_direct(tool, arguments)
         payload = {"success": ok, "message": message, "tool": tool}
         if ok and tool == "capture_drone_image" and air_client.last_image:
-            payload["image_url"] = f"/air_image/{os.path.basename(air_client.last_image)}"
+            payload["image_url"] = _air_image_url(air_client.last_image)
         return payload
     except Exception as e:
         app_logger.error(f"❌ 快捷工具执行失败: {str(e)}")

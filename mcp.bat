@@ -115,16 +115,16 @@ if not exist "%MAIN_AI_PY%" (
 
 REM ===== 自动检查并安装 Python 依赖（缺失时才安装，可重复执行）=====
 echo Checking Python dependencies...
-"%PYTHON_EXE%" -c "import carla, fastapi, uvicorn, aiohttp, fastmcp, loguru, dotenv, multipart, lxml, scenariogeneration, pandas, cv2" >nul 2>&1
+"%PYTHON_EXE%" -c "import carla, fastapi, uvicorn, aiohttp, fastmcp, loguru, dotenv, multipart, lxml, scenariogeneration, pandas, cv2, airsim" >nul 2>&1
 if errorlevel 1 (
     echo Installing Python dependencies, this may take a few minutes...
     set "HTTP_PROXY="
     set "HTTPS_PROXY="
-    "%PYTHON_EXE%" -m pip install -q --disable-pip-version-check -i https://pypi.tuna.tsinghua.edu.cn/simple "hutb\PythonAPI\carla\dist\hutb-2.10.1-cp310-cp310-win_amd64.whl" fastapi uvicorn aiohttp fastmcp loguru python-dotenv python-multipart lxml scenariogeneration pandas opencv-python
-    "%PYTHON_EXE%" -c "import carla, fastapi, uvicorn, aiohttp, fastmcp, loguru, dotenv, multipart, lxml, scenariogeneration, pandas, cv2" >nul 2>&1
+    "%PYTHON_EXE%" -m pip install -q --disable-pip-version-check -i https://pypi.tuna.tsinghua.edu.cn/simple "hutb\PythonAPI\carla\dist\hutb-2.10.1-cp310-cp310-win_amd64.whl" fastapi uvicorn aiohttp fastmcp loguru python-dotenv python-multipart lxml scenariogeneration pandas opencv-python airsim
+    "%PYTHON_EXE%" -c "import carla, fastapi, uvicorn, aiohttp, fastmcp, loguru, dotenv, multipart, lxml, scenariogeneration, pandas, cv2, airsim" >nul 2>&1
     if errorlevel 1 (
         echo [ERROR] Python dependency installation failed. Please check the network and run:
-        echo   "%PYTHON_EXE%" -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple fastapi uvicorn aiohttp fastmcp loguru python-dotenv python-multipart lxml scenariogeneration pandas
+        echo   "%PYTHON_EXE%" -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple "hutb\PythonAPI\carla\dist\hutb-2.10.1-cp310-cp310-win_amd64.whl" fastapi uvicorn aiohttp fastmcp loguru python-dotenv python-multipart lxml scenariogeneration pandas opencv-python airsim
         pause
         exit /b 1
     )
@@ -144,8 +144,8 @@ echo Python version:
 echo Install hutb package:
 REM 需要关闭代理，解决安装 whl 时的代理问题: WARNING: Retrying (Retry(total=4, connect=None, read=None, redirect=None, status=None)) after connection broken by 'ProxyError('Cannot connect to proxy.', ConnectionResetError(10054, '远程主机强迫关闭了一个现有的连接。', None, 10054, None))': /simple/msgpack-rpc-python/
 REM 制作 Python 环境步骤：
-REM dependencies/prerequisites/miniconda3/envs/hutb_3.10/python.exe -m pip install hutb\PythonAPI\carla\dist\hutb-2.9.16-cp310-cp310-win_amd64.whl
-REM dependencies/prerequisites/miniconda3/envs/hutb_3.10/python.exe -m pip install fastapi uvicorn aiohttp fastmcp loguru
+REM dependencies/prerequisites/miniconda3/envs/hutb_3.10/python.exe -m pip install hutb\PythonAPI\carla\dist\hutb-2.10.1-cp310-cp310-win_amd64.whl
+REM dependencies/prerequisites/miniconda3/envs/hutb_3.10/python.exe -m pip install fastapi uvicorn aiohttp fastmcp loguru python-dotenv python-multipart airsim
 
 REM Set environment variables
 set "PATH=%VENV_PATH%\Scripts;%VENV_PATH%;%PATH%"
